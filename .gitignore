@@ -1,0 +1,20 @@
+# build output
+bin/
+*.exe
+*.pdb
+
+# per-machine settings and data written next to the exe
+*.ini
+*.leases
+*.labels
+
+# captures (the bundled demo is kept)
+*.pcap
+*.pcapng
+!McastScope/samples/demo.pcap
+
+# editors / OS
+.vs/
+.vscode/
+Thumbs.db
+desktop.ini
