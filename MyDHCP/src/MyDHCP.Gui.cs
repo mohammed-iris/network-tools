@@ -58,13 +58,13 @@ static class Theme
         {
             Bg = H(0x202020); Sidebar = H(0x1A1A1A); Surface = H(0x2B2B2B); Input = H(0x1F1F1F); Border = H(0x3A3A3A);
             Text = H(0xF3F3F3); SubText = H(0xA8A8A8); Accent = H(0x4CC2FF); AccentHover = H(0x72CFFF); AccentText = H(0x0B1A24);
-            AccentSoft = H(0x1D3646); Good = H(0x6CCB5F); Warn = H(0xF2C14E); Bad = H(0xFF8F8F); Purple = H(0xC3A6FF); Info = H(0x7FB8E6);
+            AccentSoft = H(0x1D3646); Good = H(0x6CCB5F); Warn = H(0xF2C14E); Bad = H(0xFF8F8F); Purple = H(0xC3A6FF); Info = H(0x8DB4D9);
         }
         else
         {
             Bg = H(0xF3F3F3); Sidebar = H(0xEBEBEB); Surface = H(0xFFFFFF); Input = H(0xFBFBFB); Border = H(0xE0E0E0);
             Text = H(0x1B1B1B); SubText = H(0x5F5F5F); Accent = H(0x005FB8); AccentHover = H(0x1A70C2); AccentText = Color.White;
-            AccentSoft = H(0xDDEBF8); Good = H(0x107C10); Warn = H(0x9D5D00); Bad = H(0xC42B1C); Purple = H(0x6B3FA0); Info = H(0x005FB8);
+            AccentSoft = H(0xDDEBF8); Good = H(0x107C10); Warn = H(0x9D5D00); Bad = H(0xC42B1C); Purple = H(0x6B3FA0); Info = H(0x3A6EA5);
         }
         Base = new Font("Segoe UI", 9.5f);
         Semi = new Font("Segoe UI Semibold", 9.5f);
@@ -105,16 +105,16 @@ static class Theme
         g.ColumnHeadersDefaultCellStyle.SelectionBackColor = Surface;
         g.ColumnHeadersDefaultCellStyle.SelectionForeColor = SubText;
         g.ColumnHeadersDefaultCellStyle.Font = Semi;
-        g.ColumnHeadersDefaultCellStyle.Padding = new Padding(Px(8), 0, 0, 0);
-        g.ColumnHeadersHeight = Px(38);
+        g.ColumnHeadersDefaultCellStyle.Padding = new Padding(Px(6), 0, 0, 0);
+        g.ColumnHeadersHeight = Px(36);
         g.ColumnHeadersHeightSizeMode = DataGridViewColumnHeadersHeightSizeMode.DisableResizing;
         g.DefaultCellStyle.BackColor = Surface;
         g.DefaultCellStyle.ForeColor = Text;
         g.DefaultCellStyle.SelectionBackColor = AccentSoft;
         g.DefaultCellStyle.SelectionForeColor = Text;
         g.DefaultCellStyle.Font = Base;
-        g.DefaultCellStyle.Padding = new Padding(Px(8), 0, 0, 0);
-        g.RowTemplate.Height = Px(34);
+        g.DefaultCellStyle.Padding = new Padding(Px(6), 0, 0, 0);
+        g.RowTemplate.Height = Px(32);
         g.RowHeadersVisible = false;
         g.AllowUserToResizeRows = false;
         g.AllowUserToAddRows = editable;
@@ -1104,7 +1104,7 @@ class MainForm : Form
     bool RunNetsh(string args, out string error)
     {
         error = null;
-        var psi = new ProcessStartInfo("netsh.exe", args) { CreateNoWindow = true, WindowStyle = ProcessWindowStyle.Hidden };
+        var psi = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "netsh.exe"), args) { CreateNoWindow = true, WindowStyle = ProcessWindowStyle.Hidden };
         bool admin = IsAdmin();
         if (admin) { psi.UseShellExecute = false; psi.RedirectStandardOutput = true; }
         else { psi.UseShellExecute = true; psi.Verb = "runas"; }   // shows the Windows UAC prompt
@@ -1204,6 +1204,7 @@ class MainForm : Form
         if (!OptionalIp(fDns1, "DNS server 1", out st.Dns1, out error)) return null;
         if (!OptionalIp(fDns2, "DNS server 2", out st.Dns2, out error)) return null;
         st.Domain = fDomain.Text.Trim();
+        if (st.Domain.Length > 253 || st.Domain.Any(c => c <= 32 || c > 126)) { error = "Domain name is not valid (example: office.local)."; return null; }
         int minutes;
         if (!int.TryParse(fLease.Text.Trim(), out minutes) || minutes < 1 || minutes > 525600) { error = "Lease time must be a whole number of minutes (1 - 525600)."; return null; }
         st.LeaseSeconds = minutes * 60;
@@ -1265,6 +1266,7 @@ class MainForm : Form
         var t = new System.Threading.Thread(() =>
         {
             var r = DhcpProbe.Run(it.Ip, it.Index, it.Mac, 3000);
+            if (IsDisposed || !IsHandleCreated) return;   // the window was closed during the check
             BeginInvoke(new Action(() =>
             {
                 probing = false;
@@ -1435,6 +1437,7 @@ class MainForm : Form
             case "NAK": Stage(row, 6, "✖ NAK", Theme.Bad); Result(row, "✖ Refused " + ipText, Theme.Bad); break;
             case "POOLFULL": Result(row, "✖ No free address", Theme.Bad); break;
             case "INUSE": Stage(row, 4, "✖ " + ipText + " in use, trying next", Theme.Warn); break;
+            case "NOTOURS": Result(row, "Not leased by this server " + ipText, Theme.SubText); break;
             case "OTHERSERVER": Stage(row, 5, "→ other server", Theme.Bad); Result(row, "Chose another DHCP server " + ipText, Theme.Bad); break;
             case "DECLINE": Result(row, "✖ Declined " + ipText + " (in use)", Theme.Bad); break;
             case "RELEASE": for (int i = 3; i <= 6; i++) Stage(row, i, "—", Theme.SubText); Result(row, "Released " + ipText, Theme.SubText); break;

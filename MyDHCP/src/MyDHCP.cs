@@ -178,7 +178,8 @@ class DhcpServer
         udp = new UdpClient(AddressFamily.InterNetwork);
         udp.EnableBroadcast = true;
         // 1) Bind to the chosen card's own address.
-        udp.Client.Bind(new IPEndPoint(s.ServerIp, 67));
+        try { udp.Client.Bind(new IPEndPoint(s.ServerIp, 67)); }
+        catch { udp.Close(); throw; }
         // 2) Ask Windows to report which card each packet arrived on, so packets from other cards can be dropped.
         udp.Client.SetSocketOption(SocketOptionLevel.IP, SocketOptionName.PacketInformation, true);
         // 3) Force everything we send (including 255.255.255.255 broadcasts) out of the chosen card only.
@@ -220,7 +221,7 @@ class DhcpServer
                     if (p.Length < 4) continue;
                     var ip = IpUtil.ParseV4(p[1]);
                     long ticks;
-                    if (ip == null || !long.TryParse(p[3], out ticks)) continue;
+                    if (ip == null || !long.TryParse(p[3], out ticks) || ticks < 0 || ticks > DateTime.MaxValue.Ticks) continue;
                     var exp = new DateTime(ticks, DateTimeKind.Utc).ToLocalTime();
                     IPAddress res;
                     bool reservedHere = s.Reserved.TryGetValue(p[0], out res) && res.Equals(ip);
@@ -287,12 +288,20 @@ class DhcpServer
                 Handle(data);
             }
             catch (ObjectDisposedException) { break; }
-            catch (SocketException) { if (!running) break; }   // e.g. ICMP "port unreachable" noise
+            catch (SocketException) { if (!running) break; Thread.Sleep(20); }   // e.g. ICMP "port unreachable" noise
             catch (Exception ex) { L("Error: " + ex.Message); }
         }
     }
 
     // ---------- protocol ----------
+
+    // Host names come from the network and go into the lease file, the log and the window: printable text only.
+    static string CleanHost(byte[] raw)
+    {
+        var sb = new StringBuilder();
+        foreach (byte b in raw) if (b >= 32 && b < 127 && b != '|' && sb.Length < 63) sb.Append((char)b);
+        return sb.ToString().Trim();
+    }
 
     void Handle(byte[] d)
     {
@@ -319,7 +328,7 @@ class DhcpServer
         if (!opts.ContainsKey(53) || opts[53].Length != 1) return;
         byte type = opts[53][0];
 
-        string host = opts.ContainsKey(12) ? Encoding.ASCII.GetString(opts[12]).Trim('\0') : "";
+        string host = opts.ContainsKey(12) ? CleanHost(opts[12]) : "";
         IPAddress requested = (opts.ContainsKey(50) && opts[50].Length == 4) ? new IPAddress(opts[50]) : null;
         IPAddress serverId = (opts.ContainsKey(54) && opts[54].Length == 4) ? new IPAddress(opts[54]) : null;
         var ciaddrBytes = new byte[4]; Array.Copy(d, 12, ciaddrBytes, 0, 4);
@@ -357,9 +366,16 @@ class DhcpServer
                         St(mac, xid, keepHost, "ACK", want);
                         L("REQUEST from " + mac + Named(keepHost) + " for " + want + " -> ACK");
                     }
+                    else if (serverId == null && !leases.ContainsKey(mac) && InSubnet(want))
+                    {
+                        // Not our device: another DHCP server on this network may have given it this address.
+                        // Refusing it would throw that device off the network, so stay silent (RFC 2131, 4.3.2).
+                        L("REQUEST from " + mac + " for " + want + " - not leased by this server, ignored");
+                        St(mac, xid, host, "NOTOURS", want);
+                    }
                     else
                     {
-                        Send(Build(d, NAK, null, false), d);
+                        Send(Build(d, NAK, null, false), d, true);
                         St(mac, xid, host, "NAK", want);
                         L("REQUEST from " + mac + " for " + want + " -> NAK (not available)");
                     }
@@ -367,7 +383,12 @@ class DhcpServer
                 }
                 case DECLINE:
                 {
-                    if (requested == null) return;
+                    Lease own;
+                    if (requested == null || !leases.TryGetValue(mac, out own) || !own.Ip.Equals(requested))
+                    {
+                        L("DECLINE from " + mac + " for an address it was not given - ignored");
+                        return;
+                    }
                     leases.Remove(mac);
                     St(mac, xid, host, "DECLINE", requested);
                     leases["declined:" + requested] = new Lease { Mac = "(in use by another device)", Ip = requested, Expires = DateTime.Now.AddMinutes(10), Declined = true };
@@ -414,8 +435,9 @@ class DhcpServer
                 Lease cur; IPAddress res;
                 // No ping needed if this device already holds / was just offered this IP, or it is reserved for it.
                 skipPing = !s.PingCheck || (leases.TryGetValue(mac, out cur) && cur.Ip.Equals(ip)) || (s.Reserved.TryGetValue(mac, out res) && res.Equals(ip));
-                // Hold the address while we check it, so nothing else takes it.
-                leases[mac] = new Lease { Mac = mac, Ip = ip, Host = host, Expires = DateTime.Now.AddSeconds(60), OfferOnly = true };
+                // Hold the address while we check it, so nothing else takes it. A lease that is still running stays as it is.
+                if (!(leases.TryGetValue(mac, out cur) && !cur.OfferOnly && cur.Ip.Equals(ip)))
+                    leases[mac] = new Lease { Mac = mac, Ip = ip, Host = host, Expires = DateTime.Now.AddSeconds(60), OfferOnly = true };
             }
             if (!skipPing && AnswersPing(ip))
             {
@@ -528,14 +550,19 @@ class DhcpServer
 
     static byte[] BE(uint v) { return new[] { (byte)(v >> 24), (byte)(v >> 16), (byte)(v >> 8), (byte)v }; }
 
-    void Send(byte[] pkt, byte[] req)
+    // A refusal is always broadcast: the client may not be able to use the address it asked with (RFC 2131, 4.1).
+    static IPEndPoint ReplyTo(byte[] req, bool refusal)
     {
         var gi = new byte[4]; Array.Copy(req, 24, gi, 0, 4);
         var ci = new byte[4]; Array.Copy(req, 12, ci, 0, 4);
-        IPEndPoint to;
-        if (IpUtil.ToU(new IPAddress(gi)) != 0) to = new IPEndPoint(new IPAddress(gi), 67);       // via relay agent
-        else if (IpUtil.ToU(new IPAddress(ci)) != 0) to = new IPEndPoint(new IPAddress(ci), 68);  // renewing client
-        else to = new IPEndPoint(IPAddress.Broadcast, 68);
+        if (IpUtil.ToU(new IPAddress(gi)) != 0) return new IPEndPoint(new IPAddress(gi), 67);                 // via relay agent
+        if (!refusal && IpUtil.ToU(new IPAddress(ci)) != 0) return new IPEndPoint(new IPAddress(ci), 68);     // renewing client
+        return new IPEndPoint(IPAddress.Broadcast, 68);
+    }
+
+    void Send(byte[] pkt, byte[] req, bool refusal = false)
+    {
+        var to = ReplyTo(req, refusal);
         try { udp.Send(pkt, pkt.Length, to); }
         catch (Exception ex) { L("Send failed: " + ex.Message); }
     }
