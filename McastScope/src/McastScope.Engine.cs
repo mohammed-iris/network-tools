@@ -343,6 +343,7 @@ class Engine
 {
     public const string DefaultBpf = "ip multicast or ip6 multicast";
     const int RingFrames = 20000;
+    const int MaxEntries = 20000;        // most streams, groups, routers or queriers kept; a flood cannot fill the memory
     static readonly byte[] Magic = Encoding.ASCII.GetBytes("MCT1");
     public const int MctSize = 21;   // magic(4) initial TTL(1) seq(4) send time ns(8) sender IPv4(4)
 
@@ -355,7 +356,7 @@ class Engine
     public Queue<Frame> Ring;
     public List<double[]> Hist;          // { time, pps, bps }
     public List<Msg> Alarms;
-    HashSet<string> alarmKeys;
+    HashSet<string> alarmKeys, fullTables;
     public long TotalPkts, TotalBytes, NonMcast, Malformed;
     long winPkts, winBytes;
     public double CurPps, CurBps, Started;
@@ -388,6 +389,7 @@ class Engine
             Hist = new List<double[]>();
             Alarms = new List<Msg>();
             alarmKeys = new HashSet<string>();
+            fullTables = new HashSet<string>();
             TotalPkts = TotalBytes = NonMcast = Malformed = winPkts = winBytes = 0;
             CurPps = CurBps = 0;
             Started = lastTick = U.Now();
@@ -486,6 +488,14 @@ class Engine
             Events.Insert(0, new McEvent { Seq = ++eventSeq, T = U.Now(), Level = level, Kind = kind, Text = text });
             if (Events.Count > 1000) Events.RemoveAt(Events.Count - 1);
         }
+    }
+
+    // True when a table is full. The first time, an event says so.
+    bool Full(int count, string what)
+    {
+        if (count < MaxEntries) return false;
+        if (fullTables.Add(what)) Event("warn", "More than " + MaxEntries.ToString("#,0") + " " + what + ": new ones are counted but not listed", "capture");
+        return true;
     }
 
     // ------------------------------------------------------------ frame parsing
@@ -611,6 +621,7 @@ class Engine
         McStream s;
         if (!Streams.TryGetValue(key, out s))
         {
+            if (Full(Streams.Count, "streams")) return;
             s = new McStream { Key = key, Af = af, Src = src, Group = group, Proto = proto, Sport = sport, Dport = dport, First = now, Last = now };
             var l = LabelFor(group, dport);
             s.Label = l[0]; s.Category = l[1];
@@ -734,6 +745,7 @@ class Engine
         if (!Routers.TryGetValue(ip, out r))
         {
             r = new Router { Ip = ip, Mac = mac, First = now, Last = now };
+            if (Full(Routers.Count, "routers")) return r;
             Routers[ip] = r;
             Event("info", "Router/gateway seen: " + ip + " (" + mac + ", " + Known.Vendor(mac) + ") via " + proto, "router");
         }
@@ -758,6 +770,7 @@ class Engine
             Querier q;
             if (!Queriers.TryGetValue(src, out q))
             {
+                if (Full(Queriers.Count, "queriers")) return;
                 q = new Querier { Ip = src, Mac = smac, Family = 4, Version = ver, First = now, MaxResp = p[1] / 10.0, Qqic = qqic };
                 Queriers[src] = q;
                 string v = Known.Vendor(smac);
@@ -817,6 +830,7 @@ class Engine
             Querier q;
             if (!Queriers.TryGetValue(src, out q))
             {
+                if (Full(Queriers.Count, "queriers")) return;
                 q = new Querier { Ip = src, Mac = smac, Family = 6, Version = ver, First = now, MaxResp = U16(p, 4) / 1000.0, Qqic = ver == 2 ? p[25] : -1 };
                 Queriers[src] = q;
                 Event("info", "MLDv" + ver + " querier seen: " + src, "igmp");
@@ -860,6 +874,7 @@ class Engine
         IgmpGroup g;
         if (!Groups.TryGetValue(group, out g))
         {
+            if (Full(Groups.Count, "groups")) return;
             g = new IgmpGroup { Group = group, First = now, Version = ver };
             Groups[group] = g;
         }
@@ -867,6 +882,7 @@ class Engine
         if (action == "join")
         {
             bool isNew = !g.Reporters.ContainsKey(host);
+            if (isNew && Full(g.Reporters.Count, "members of one group")) return;
             g.Reporters[host] = now;
             g.LastReport = now;
             if (srcs.Count > 0 && !exclude)
@@ -1301,7 +1317,7 @@ class Engine
         {
             try
             {
-                var psi = new ProcessStartInfo("netsh", "interface " + fam + " show joins")
+                var psi = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "netsh.exe"), "interface " + fam + " show joins")
                 { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true };
                 using (var p = Process.Start(psi))
                 {
@@ -1612,6 +1628,7 @@ static class PcapFile
         using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
         using (var r = new BinaryReader(fs))
         {
+            if (fs.Length < 24) throw new InvalidDataException("not a pcap or pcapng file");
             uint magic = r.ReadUInt32();
             if (magic == 0x0A0D0D0A) { foreach (var f in ReadNg(r)) yield return f; yield break; }
             bool swap, nano;
@@ -1682,10 +1699,11 @@ static class PcapFile
             }
             else if (type == 6 && body.Length >= 20)    // enhanced packet
             {
-                int ifid = (int)Get32(body, 0, swap);
+                uint card = Get32(body, 0, swap);
+                int ifid = card < links.Count ? (int)card : int.MaxValue;
                 ulong ts = ((ulong)Get32(body, 4, swap) << 32) | Get32(body, 8, swap);
                 int cap = (int)Get32(body, 12, swap);
-                if (cap < 0 || 20 + cap > body.Length) continue;
+                if (cap < 0 || cap > body.Length - 20) continue;
                 var data = new byte[cap];
                 Buffer.BlockCopy(body, 20, data, 0, cap);
                 double res = ifid < resol.Count ? resol[ifid] : 1e-6;

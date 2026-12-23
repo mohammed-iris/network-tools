@@ -30,6 +30,14 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1
 
 Both executables are written to `.\bin`. Each tool also has its own `build.ps1` in its folder.
 
+## Tests
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\tests\run.ps1
+```
+
+They cover what both tools read from the network and from files: DHCP requests, saved leases, multicast packets and capture files, damaged ones included. GitHub runs them on Windows for every pull request.
+
 ## Repository layout
 
 ```
@@ -40,6 +48,7 @@ network-tools/
 │   ├── build.ps1
 │   ├── src/               MyDHCP.cs (DHCP engine), MyDHCP.Gui.cs (interface)
 │   └── docs/              screenshots
+├── tests/                 tests for both tools
 └── McastScope/
     ├── README.md          full documentation
     ├── build.ps1
